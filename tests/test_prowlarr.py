@@ -112,6 +112,18 @@ class TestProwlarrPlugin(unittest.TestCase):
         self.assertGreater(res['pub_date'], 0)
 
     @patch('prowlarr.prowlarr.get_response')
+    def test_books_category_requests_newznab_books(self, mock_get_response):
+        # Newznab: 7000 is Books, 8000 is Other
+        mock_get_response.return_value = json.dumps([])
+        engine = prowlarr.prowlarr()
+        engine.api_key = "valid_test_key"
+        engine.multithreaded = False
+        engine.search("sunrise on the reaping", "books")
+        url = mock_get_response.call_args[0][0]
+        self.assertIn("categories=7000", url)
+        self.assertNotIn("categories=8000", url)
+
+    @patch('prowlarr.prowlarr.get_response')
     def test_unconfigured_api_key(self, mock_get_response):
         engine = prowlarr.prowlarr()
         engine.api_key = "YOUR_API_KEY_HERE"
