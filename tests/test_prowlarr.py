@@ -32,6 +32,12 @@ class TestProwlarrPlugin(unittest.TestCase):
         ts3 = _parse_iso_date("2024-03-15T15:00:00+03:00")
         self.assertEqual(ts1, ts3)
 
+        # Python 3.10 compatibility: 1-digit and 7-digit (.NET) fractional seconds
+        ts4 = _parse_iso_date("2024-03-15T12:00:00.1234567Z")
+        self.assertEqual(ts1, ts4)
+        ts5 = _parse_iso_date("2024-03-15T12:00:00.5Z")
+        self.assertEqual(ts1, ts5)
+
         # Empty or invalid dates
         self.assertEqual(_parse_iso_date(None), -1)
         self.assertEqual(_parse_iso_date(""), -1)
@@ -470,6 +476,174 @@ class TestProwlarrPlugin(unittest.TestCase):
             engine.download_torrent("http://127.0.0.1:9696/1/download")
 
         self.assertEqual(stdout_buf.getvalue().strip(), f"{magnet} http://127.0.0.1:9696/1/download")
+
+    def test_download_torrent_rejects_html_payload(self):
+        import io
+        engine = prowlarr.prowlarr()
+        engine.url = "http://127.0.0.1:9696"
+        engine.api_key = "secret_prowlarr_key"
+
+        class HtmlResp:
+            headers = {'Content-Type': 'text/html'}
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self):
+                return b"<html><body>Login Required</body></html>"
+
+        with patch('urllib.request.OpenerDirector.open', return_value=HtmlResp()):
+            self.assertIsNone(engine._download_to_temp_or_magnet("http://127.0.0.1:9696/1/download", send_api_key=True))
+
+        stdout_buf = io.StringIO()
+        with patch('urllib.request.OpenerDirector.open', return_value=HtmlResp()), \
+             patch.object(prowlarr, 'helpers', None), \
+             patch('sys.stdout', stdout_buf):
+            engine.download_torrent("http://127.0.0.1:9696/1/download")
+
+        self.assertEqual(stdout_buf.getvalue().strip(), "http://127.0.0.1:9696/1/download")
+
+    def test_safe_redirect_handler_strips_api_key_cross_host(self):
+        import io
+        import urllib.request
+        handler = prowlarr._SafeRedirectHandler("http://127.0.0.1:9696")
+
+        req = urllib.request.Request("http://127.0.0.1:9696/1/download")
+        req.add_header("X-Api-Key", "secret_key")
+
+        cross_req = handler.redirect_request(
+            req, io.BytesIO(b""), 302, "Found", {}, "https://external-tracker.example/dl.torrent"
+        )
+        self.assertIsNotNone(cross_req)
+        self.assertFalse(cross_req.has_header("X-Api-Key"))
+
+        same_req = handler.redirect_request(
+            req, io.BytesIO(b""), 302, "Found", {}, "http://127.0.0.1:9696/2/download"
+        )
+        self.assertIsNotNone(same_req)
+        self.assertEqual(same_req.get_header("X-api-key"), "secret_key")
+
+    def test_fetch_response_gzip_decompression(self):
+        import gzip
+        engine = prowlarr.prowlarr()
+        engine.url = "http://127.0.0.1:9696"
+        engine.api_key = "valid_key"
+
+        payload = json.dumps([{"title": "Gzipped Release"}]).encode('utf-8')
+        compressed = gzip.compress(payload)
+
+        class GzipResp:
+            headers = {'Content-Encoding': 'gzip'}
+            def __init__(self):
+                self.headers = GzipResp.DummyHeaders()
+            class DummyHeaders:
+                def get(self, k, d=''):
+                    return 'gzip' if k.lower() == 'content-encoding' else d
+                def get_content_charset(self):
+                    return 'utf-8'
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self):
+                return compressed
+
+        with patch('urllib.request.OpenerDirector.open', return_value=GzipResp()):
+            text, err = engine._fetch_response("http://127.0.0.1:9696/api/v1/search?query=test")
+        self.assertIsNone(err)
+        self.assertIn("Gzipped Release", text)
+
+    def test_is_prowlarr_url_with_url_base(self):
+        engine = prowlarr.prowlarr()
+        engine.url = "https://nas.local:9696/prowlarr"
+        self.assertTrue(engine._is_prowlarr_url("https://nas.local:9696/prowlarr/api/v1/search"))
+        self.assertFalse(engine._is_prowlarr_url("https://nas.local:9696/prowlarr-evil/dl"))
+        self.assertFalse(engine._is_prowlarr_url("https://evil.example/prowlarr/api/v1/search"))
+
+    def test_get_indexers_filters_capabilities_supports_search_exclude_and_priority(self):
+        engine = prowlarr.prowlarr()
+        engine.api_key = "valid_key"
+        engine.exclude_indexers = ["SlowTracker", "50"]
+
+        mock_indexers = [
+            {
+                "id": 10, "name": "LowPriorityMovies", "enable": True, "protocol": "torrent",
+                "supportsSearch": True, "priority": 40,
+                "capabilities": {"categories": [{"id": 2000, "subCategories": [{"id": 2040}]}]}
+            },
+            {
+                "id": 20, "name": "HighPriorityMoviesHD", "enable": True, "protocol": "torrent",
+                "supportsSearch": True, "priority": 5,
+                "capabilities": {"categories": [{"id": 2040}]}
+            },
+            {
+                "id": 30, "name": "BooksOnly", "enable": True, "protocol": "torrent",
+                "supportsSearch": True, "priority": 1,
+                "capabilities": {"categories": [{"id": 7000, "subCategories": [{"id": 7020}]}]}
+            },
+            {
+                "id": 40, "name": "RssOnly", "enable": True, "protocol": "torrent",
+                "supportsSearch": False, "priority": 1,
+                "capabilities": {"categories": [{"id": 2000}]}
+            },
+            {
+                "id": 45, "name": "SlowTracker", "enable": True, "protocol": "torrent",
+                "supportsSearch": True, "priority": 1,
+                "capabilities": {"categories": [{"id": 2000}]}
+            },
+            {
+                "id": 50, "name": "ExcludedById", "enable": True, "protocol": "torrent",
+                "supportsSearch": True, "priority": 1,
+                "capabilities": {"categories": [{"id": 2000}]}
+            },
+        ]
+        engine.get_response = MagicMock(return_value=json.dumps(mock_indexers))
+        filtered = engine.get_indexers("inception", categories=["2000"])
+        self.assertIsNotNone(filtered)
+        self.assertEqual([i["id"] for i in filtered], [20, 10])
+
+    def test_freeleech_only_filter(self):
+        engine = prowlarr.prowlarr()
+        engine.freeleech_only = True
+        engine.show_flags = False
+
+        fl_item = {
+            "title": "Freeleech Release",
+            "indexer": "PrivateTracker",
+            "indexerFlags": ["G_Freeleech"],
+            "downloadUrl": "http://127.0.0.1:9696/dl/1",
+            "protocol": "torrent",
+            "size": 1000,
+        }
+        half_item = {
+            "title": "Halfleech Release",
+            "indexer": "PrivateTracker",
+            "indexerFlags": ["G_Halfleech"],
+            "downloadUrl": "http://127.0.0.1:9696/dl/2",
+            "protocol": "torrent",
+            "size": 1000,
+        }
+        plain_item = {
+            "title": "Regular Release",
+            "indexer": "PrivateTracker",
+            "downloadUrl": "http://127.0.0.1:9696/dl/3",
+            "protocol": "torrent",
+            "size": 1000,
+        }
+
+        self.assertIsNotNone(engine.format_release(fl_item))
+        self.assertIsNone(engine.format_release(half_item))
+        self.assertIsNone(engine.format_release(plain_item))
+
+    def test_verify_ssl_false_configures_unverified_https_handler(self):
+        import ssl
+        import urllib.request
+        engine = prowlarr.prowlarr()
+        engine.verify_ssl = False
+        opener = engine._build_opener()
+        https_handlers = [h for h in opener.handlers if isinstance(h, urllib.request.HTTPSHandler)]
+        self.assertEqual(len(https_handlers), 1)
+        self.assertEqual(https_handlers[0]._context.verify_mode, ssl.CERT_NONE)
 
 
 if __name__ == '__main__':
