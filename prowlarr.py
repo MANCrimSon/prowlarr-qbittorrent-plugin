@@ -207,7 +207,7 @@ class prowlarr:
     supported_categories = {
         'all': None,
         'anime': ['5070'],
-        'books': ['8000'],
+        'books': ['7000'],
         'games': ['1000', '4000'],
         'movies': ['2000'],
         'music': ['3000'],
