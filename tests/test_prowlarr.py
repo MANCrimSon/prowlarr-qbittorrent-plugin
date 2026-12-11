@@ -478,7 +478,6 @@ class TestProwlarrPlugin(unittest.TestCase):
         self.assertEqual(stdout_buf.getvalue().strip(), f"{magnet} http://127.0.0.1:9696/1/download")
 
     def test_download_torrent_rejects_html_payload(self):
-        import io
         engine = prowlarr.prowlarr()
         engine.url = "http://127.0.0.1:9696"
         engine.api_key = "secret_prowlarr_key"
@@ -493,15 +492,59 @@ class TestProwlarrPlugin(unittest.TestCase):
                 return b"<html><body>Login Required</body></html>"
 
         with patch('urllib.request.OpenerDirector.open', return_value=HtmlResp()):
-            self.assertIsNone(engine._download_to_temp_or_magnet("http://127.0.0.1:9696/1/download", send_api_key=True))
+            res, err = engine._download_to_temp_or_magnet("http://127.0.0.1:9696/1/download", send_api_key=True)
+            self.assertIsNone(res)
+            self.assertIn("non-torrent response", err)
 
-        stdout_buf = io.StringIO()
+        mock_helpers = MagicMock()
         with patch('urllib.request.OpenerDirector.open', return_value=HtmlResp()), \
-             patch.object(prowlarr, 'helpers', None), \
-             patch('sys.stdout', stdout_buf):
-            engine.download_torrent("http://127.0.0.1:9696/1/download")
+             patch.object(prowlarr, 'helpers', mock_helpers):
+            with self.assertRaises(SystemExit) as ctx:
+                engine.download_torrent("http://127.0.0.1:9696/1/download")
+            self.assertIn("non-torrent response", str(ctx.exception))
+            mock_helpers.download_file.assert_not_called()
 
-        self.assertEqual(stdout_buf.getvalue().strip(), "http://127.0.0.1:9696/1/download")
+    def test_download_torrent_prowlarr_http_error_no_retry_and_xml_detail(self):
+        import io
+        engine = prowlarr.prowlarr()
+        engine.url = "http://127.0.0.1:9696"
+        engine.api_key = "secret_prowlarr_key"
+
+        xml_500 = b'<?xml version="1.0" encoding="UTF-8"?><error code="500" description="Download failed: Site responded with html content." />'
+        http_500 = urllib.error.HTTPError(
+            "http://127.0.0.1:9696/108/download",
+            500,
+            "Internal Server Error",
+            {},
+            io.BytesIO(xml_500),
+        )
+        mock_helpers = MagicMock()
+        with patch('urllib.request.OpenerDirector.open', side_effect=http_500), \
+             patch.object(prowlarr, 'helpers', mock_helpers):
+            with self.assertRaises(SystemExit) as ctx:
+                engine.download_torrent("http://127.0.0.1:9696/108/download?link=abc")
+            msg = str(ctx.exception)
+            self.assertIn("HTTP 500", msg)
+            self.assertIn("Site responded with html content", msg)
+            mock_helpers.download_file.assert_not_called()
+
+        xml_429 = b'<?xml version="1.0" encoding="UTF-8"?><error code="429" description="Indexer is disabled till 00:14:51 due to recent failures." />'
+        http_429 = urllib.error.HTTPError(
+            "http://127.0.0.1:9696/108/download",
+            429,
+            "Too Many Requests",
+            {"Retry-After": "300"},
+            io.BytesIO(xml_429),
+        )
+        with patch('urllib.request.OpenerDirector.open', side_effect=http_429), \
+             patch.object(prowlarr, 'helpers', mock_helpers):
+            with self.assertRaises(SystemExit) as ctx:
+                engine.download_torrent("http://127.0.0.1:9696/108/download?link=abc")
+            msg = str(ctx.exception)
+            self.assertIn("HTTP 429", msg)
+            self.assertIn("Indexer is disabled", msg)
+            self.assertIn("Retry-After: 300s", msg)
+            mock_helpers.download_file.assert_not_called()
 
     def test_safe_redirect_handler_strips_api_key_cross_host(self):
         import io

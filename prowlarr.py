@@ -18,6 +18,7 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.cookiejar import CookieJar
 from threading import Lock
@@ -253,6 +254,31 @@ def _indexer_supports_categories(indexer_obj: Dict[str, Any], requested_categori
     return False
 
 
+def _extract_prowlarr_error(body: str) -> str:
+    """Extract human-readable error message from Prowlarr XML or JSON error payloads."""
+    if not body:
+        return ""
+    stripped = body.strip()
+    if not stripped:
+        return ""
+    if stripped.startswith('<'):
+        try:
+            root = ET.fromstring(stripped)
+            desc = root.attrib.get('description')
+            if desc:
+                return desc.strip()
+        except Exception:
+            pass
+    if stripped.startswith('{'):
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, dict) and parsed.get('message'):
+                return str(parsed['message']).strip()
+        except Exception:
+            pass
+    return ""
+
+
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Strip Prowlarr X-Api-Key header when an HTTP redirect targets a different host."""
 
@@ -338,7 +364,7 @@ class prowlarr:
             handlers.append(urllib.request.HTTPSHandler(context=ssl_context))
         return urllib.request.build_opener(*handlers)
 
-    def _download_to_temp_or_magnet(self, download_url: str, send_api_key: bool) -> Optional[str]:
+    def _download_to_temp_or_magnet(self, download_url: str, send_api_key: bool) -> Tuple[Optional[str], Optional[str]]:
         """Download torrent to a temp file or resolve magnet redirect in a single HTTP request."""
         try:
             req = urllib.request.Request(download_url)
@@ -351,34 +377,46 @@ class prowlarr:
                 data = _decompress_response(resp.read(), resp.headers)
 
             if data.startswith(b'magnet:?'):
-                return data.decode('utf-8', errors='replace').strip()
+                return data.decode('utf-8', errors='replace').strip(), None
 
             # Reject HTML/error pages instead of writing a corrupt .torrent file
             if not data.startswith(b'd'):
-                return None
+                return None, "Received non-torrent response (HTML/error page instead of .torrent)"
 
             fd, tmp_path = tempfile.mkstemp(suffix='.torrent')
             try:
                 with os.fdopen(fd, 'wb') as tmp_file:
                     tmp_file.write(data)
-            except Exception:
+            except Exception as exc:
                 try:
                     os.unlink(tmp_path)
                 except OSError:
                     pass
-                return None
-            return tmp_path
+                return None, f"Failed to save temporary .torrent file: {exc}"
+            return tmp_path, None
         except urllib.error.HTTPError as e:
             try:
                 if e.code in (301, 302, 303, 307, 308):
                     redirect_url = e.headers.get('Location')
                     if redirect_url and redirect_url.startswith('magnet:?'):
-                        return redirect_url
-                return None
+                        return redirect_url, None
+                raw_body = ""
+                try:
+                    raw_body = e.read().decode('utf-8', errors='replace')
+                except Exception:
+                    pass
+                detail = _extract_prowlarr_error(raw_body)
+                retry_after = e.headers.get('Retry-After') if e.headers else None
+                parts = [f"HTTP {e.code} {e.reason}".strip()]
+                if detail:
+                    parts.append(detail)
+                if retry_after:
+                    parts.append(f"Retry-After: {retry_after}s")
+                return None, " - ".join(parts)
             finally:
                 e.close()
-        except Exception:
-            return None
+        except Exception as exc:
+            return None, str(exc)
 
     def download_torrent(self, download_url: str) -> None:
         """Handle torrent or magnet download request from qBittorrent."""
@@ -390,9 +428,12 @@ class prowlarr:
         _proxy_manager.enable_proxy(not is_local_prowlarr)
 
         try:
-            result = self._download_to_temp_or_magnet(download_url, send_api_key=is_local_prowlarr)
+            result, err = self._download_to_temp_or_magnet(download_url, send_api_key=is_local_prowlarr)
             if result is not None:
                 print(f"{result} {download_url}")
+            elif is_local_prowlarr:
+                # Never retry Prowlarr download URLs via helpers.download_file (prevents duplicate hits / 429 backoff)
+                raise SystemExit(f"Prowlarr download failed: {err or 'Unknown error'}")
             elif helpers is not None:
                 print(helpers.download_file(download_url))
             else:
